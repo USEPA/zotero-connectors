@@ -25,10 +25,7 @@
 
 const MAX_BACKOFF = 64e3;
 
-let HEADERS_SPECIAL_HANDLING = ['User-Agent'];
-if (Zotero.isChromium) {
-	HEADERS_SPECIAL_HANDLING.push('Referer');
-}
+const HEADERS_SPECIAL_HANDLING = ['User-Agent', 'Cookie', 'Referer'];
 
 /**
  * Functions for performing HTTP requests, both via XMLHTTPRequest and using a hidden browser
@@ -76,6 +73,8 @@ Zotero.HTTP = new function() {
 	 *         <li>successCodes - HTTP status codes that are considered successful, or FALSE to allow all</li>
 	 *         <li>maxBackoff - how many times should a HTTP 429 backoff be attempted before the request fails
 	 *         		[default 0]</li>
+	 *         <li>forceInject - force the request to be sent via the inject script, even if it's not a same-origin request
+	 *         		[default false]</li>
 	 *     </ul>
 	 * @return {Promise<XMLHttpRequest>} A promise resolved with the XMLHttpRequest object if the
 	 *     request succeeds, or rejected if the browser is offline or a non-2XX status response
@@ -94,6 +93,7 @@ Zotero.HTTP = new function() {
 			successCodes: null,
 			maxBackoff: 10,
 			backoff: 0,
+			forceInject: false,
 		}, options);
 		let originalOptions = Zotero.Utilities.deepCopy(options);
 		
@@ -125,7 +125,7 @@ Zotero.HTTP = new function() {
 					await Zotero.Promise.delay(Math.min(Math.pow(2, options.backoff)*1000, MAX_BACKOFF) + Math.round(Math.random() * 1000));
 				}
 				originalOptions.backoff++;
-				return this.request(method, url, originalOptions);
+				return Zotero.HTTP.request(method, url, originalOptions);
 			}
 			throw e;
 		}
@@ -133,6 +133,7 @@ Zotero.HTTP = new function() {
 	
 	this._requestXHR = async function(method, url, options) {
 		var useContentXHR = false;
+		let DNRRuleID;
 		
 		// There is no reason to run xhr not from background page for web extensions since those
 		// requests send full browser cookies.
@@ -142,7 +143,7 @@ Zotero.HTTP = new function() {
 		// the background page since we're unable to replace user-agent via an on-page xhr and
 		// since user-agent option is explicitly set, it takes priority.
 		let sameOriginRequestViaSafari = Zotero.isSafari && Zotero.HTTP.isSameOrigin(url) && !options.headers['User-Agent'];
-		if (Zotero.isInject && !sameOriginRequestViaSafari) {
+		if (Zotero.isInject && !options.forceInject && !sameOriginRequestViaSafari) {
 			// The privileged XHR that Firefox makes available to content scripts so that they
 			// can make cross-domain requests doesn't include the Referer header in requests [1],
 			// so sites that check for it don't work properly. As long as we're not making a
@@ -194,7 +195,7 @@ Zotero.HTTP = new function() {
 			if (options.body != null) {
 				throw new Error(`HTTP ${method} cannot have a request body (${options.body})`)
 			}
-		} else if(options.body) {
+		} else if(options.body && !(options.body instanceof ArrayBuffer)) {
 			if (options.headers["Content-Type"] !== 'multipart/form-data') {
 				options.body = typeof options.body == 'string' ? options.body : JSON.stringify(options.body);
 
@@ -217,6 +218,9 @@ Zotero.HTTP = new function() {
 		}	
 		
 		if (Zotero.isBackground) {
+			if (options.referrer) {
+				options.headers['Referer'] = options.referrer;
+			}
 			let replaceHeaders = HEADERS_SPECIAL_HANDLING.filter(header => !!options.headers[header])
 				.map(header => {
 					const val = { name: header, value: options.headers[header] }
@@ -224,7 +228,7 @@ Zotero.HTTP = new function() {
 					return val;
 				});
 			if (replaceHeaders.length) {
-				await Zotero.WebRequestIntercept.replaceHeaders(url, replaceHeaders);
+				DNRRuleID = await Zotero.WebRequestIntercept.replaceHeaders(url, replaceHeaders);
 			}
 		}
 		Zotero.debug(`HTTP ${method} ${url}${logBody}`);
@@ -249,15 +253,14 @@ Zotero.HTTP = new function() {
 		
 		xmlhttp.send(options.body);
 		
-		return promise.then(function(xmlhttp) {
-			if (options.debug) {
-				if (xmlhttp.responseType == '' || xmlhttp.responseType == 'text') {
-					Zotero.debug(`HTTP ${xmlhttp.status} response: ${xmlhttp.responseText}`);
-				}
-				else {
-					Zotero.debug(`HTTP ${xmlhttp.status} response`);
-				}
-			}	
+		try {
+			xmlhttp = await promise;
+			if (options.debug && (xmlhttp.responseType === '' || xmlhttp.responseType === 'text')) {
+				Zotero.debug(`HTTP ${xmlhttp.status} ${xmlhttp.responseURL} response: ${xmlhttp.responseText}`);
+			}
+			else {
+				Zotero.debug(`HTTP ${xmlhttp.status} ${xmlhttp.responseURL} response`);
+			}
 			
 			let invalidDefaultStatus = options.successCodes === null &&
 				(xmlhttp.status < 200 || xmlhttp.status >= 300);
@@ -266,7 +269,12 @@ Zotero.HTTP = new function() {
 				throw new Zotero.HTTP.StatusError(xmlhttp, url, typeof xmlhttp.responseText == 'string' ? xmlhttp.responseText : undefined);
 			}
 			return xmlhttp;
-		});
+		}
+		finally {
+			if (DNRRuleID) {
+				await Zotero.WebRequestIntercept.removeRuleDNR(DNRRuleID);
+			}
+		}
 	}
 	
 	this._requestFetch = async function(method, url, options) {
@@ -309,7 +317,7 @@ Zotero.HTTP = new function() {
 				if (options.body != null) {
 					throw new Error(`HTTP ${method} cannot have a request body (${options.body})`)
 				}
-			} else if(options.body) {
+			} else if (options.body && !(options.body instanceof ArrayBuffer)) {
 				if (options.headers["Content-Type"] !== 'multipart/form-data') {
 					options.body = typeof options.body == 'string' ? options.body : JSON.stringify(options.body);
 
@@ -347,17 +355,16 @@ Zotero.HTTP = new function() {
 			let replaceHeaders = HEADERS_SPECIAL_HANDLING.filter(header => !!options.headers[header])
 				.map(header => {
 					const val = { name: header, value: options.headers[header] }
-					delete options.headers['User-Agent'];
+					delete options.headers[header];
 					return val;
 				});
 			if (replaceHeaders.length) {
 				DNRRuleID = await Zotero.WebRequestIntercept.replaceHeaders(url, replaceHeaders);
 			}
-			let headers = new Headers(options.headers);
 			try {
 				let fetchOptions = {
 					method,
-					headers,
+					headers: options.headers,
 					body: options.body,
 					credentials: Zotero.isInject ? 'same-origin' : 'include',
 				}
@@ -371,7 +378,20 @@ Zotero.HTTP = new function() {
 					err = new Zotero.HTTP.TimeoutError(url, options.timeout);
 				}
 				else {
-					err = new Zotero.HTTP.StatusError({status: 0}, url);
+					if (options.successCodes === false) {
+						return {
+							status: 0,
+							responseText: e.message,
+							response: e.message,
+							responseURL: url,
+							responseType: options.responseType,
+							statusText: e.message,
+							getAllResponseHeaders: () => "",
+							getResponseHeader: () => ""
+						}
+						Zotero.debug(`HTTP 0 ${url} response: ${e.message}`);
+					}
+					err = new Zotero.HTTP.StatusError({ status: 0 }, url, e.message);
 				}
 				// Zotero.logError(err);
 				throw err;
@@ -397,15 +417,13 @@ Zotero.HTTP = new function() {
 			}
 			else {
 				responseData = await response.text();
-			} 
+			}
 
-			if (options.debug) {
-				if (options.responseType == '' || options.responseType == 'text') {
-					Zotero.debug(`HTTP ${response.status} response: ${responseData}`);
-				}
-				else {
-					Zotero.debug(`HTTP ${xmlhttp.status} response`);
-				}
+			if (options.debug && (options.responseType === 'json' || options.responseType === 'text')) {
+				Zotero.debug(`HTTP ${response.status} ${response.url} response: ${responseData}`);
+			}
+			else {
+				Zotero.debug(`HTTP ${response.status} ${response.url} response`);
 			}
 			
 			let responseHeaders = {};

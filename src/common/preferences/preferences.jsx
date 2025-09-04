@@ -157,7 +157,7 @@ var Zotero_Preferences = {
 Zotero_Preferences.General = {
 	init: function() {
 
-		if (Zotero.isBrowserExt && !Zotero.isManifestV3) {
+		if (Zotero.isBrowserExt) {
 			let elem = document.getElementById('intercept-and-import');
 			elem.style.display = null;
 			this.mimeTypeHandlingComponent = React.createElement(Zotero_Preferences.Components.MIMETypeHandling, null);
@@ -166,8 +166,6 @@ Zotero_Preferences.General = {
 
 		ReactDOM.render(React.createElement(Zotero_Preferences.Components.ClientStatus, null),
 			document.getElementById("client-status"));
-		document.getElementById("general-button-authorize").onclick =
-			document.getElementById("general-button-reauthorize").onclick = Zotero_Preferences.General.authorize;
 		document.getElementById("general-button-clear-credentials").onclick = Zotero_Preferences.General.clearCredentials;
 
 		Zotero.API.getUserInfo().then(Zotero_Preferences.General.updateAuthorization);
@@ -183,18 +181,6 @@ Zotero_Preferences.General = {
 		if(userInfo) {
 			document.getElementById('general-span-authorization-username').textContent = userInfo.username;
 		}
-	},
-
-	/**
-	 * Authorizes the user
-	 */
-	authorize: function() {
-		Zotero.API.authorize().then(function(data) {
-			Zotero_Preferences.General.updateAuthorization(data);
-		}, function(e) {
-			if (e.message.includes('cancelled')) return;
-			alert("Authorization could not be completed.\n\n"+e.message)
-		});
 	},
 
 	/**
@@ -314,7 +300,7 @@ Zotero_Preferences.Advanced = {
 		toggleDisabled(submitOutputButton, true);
 
 		// We have to request permissions within a user gesture (even though we use this in Zotero.getSystemInfo())
-		if (Zotero.isBrowserExt) {
+		if (Zotero.isBrowserExt && !Zotero.isDebug) {
 			try {
 				await browser.permissions.request({permissions: ['management']});
 			} catch (e) {
@@ -349,7 +335,7 @@ Zotero_Preferences.Advanced = {
 		toggleDisabled(reportErrorsButton, true);
 		
 		// We have to request permissions within a user gesture (even though we use this in Zotero.getSystemInfo())
-		if (Zotero.isBrowserExt) {
+		if (Zotero.isBrowserExt && !Zotero.isDebug) {
 			try {
 				await browser.permissions.request({permissions: ['management']});
 			} catch (e) {
@@ -800,8 +786,14 @@ Zotero_Preferences.Components.MIMETypeHandling = class MIMETypeHandling extends 
 	}
 	
 	handleCheckboxChange(event) {
-		Zotero.Prefs.set('interceptKnownFileTypes', event.target.checked);
-		this.setState({enabled: event.target.checked});
+		const isEnabled = event.target.checked;
+		Zotero.Prefs.set('interceptKnownFileTypes', isEnabled);
+		this.setState({enabled: isEnabled});
+		if (isEnabled) {
+			Zotero.ContentTypeHandler.enable();
+		} else {
+			Zotero.ContentTypeHandler.disable();
+		}
 	}
 	
 	handleSelectChange(event) {

@@ -28,8 +28,6 @@
 
 "use strict";
 
-const MAX_STRING_LENGTH = 64 * 1024 * 1024;
-
 Zotero.Utilities = Zotero.Utilities || {};
 
 Zotero.Utilities.Connector = {
@@ -80,40 +78,23 @@ Zotero.Utilities.Connector = {
 		}
 	},
 	
-	// Chrome has a limit of somewhere between 64 and 128 MB for messages.
-	// There's been an open bug on the chrome bugtracker to fix this since
-	// 2017: https://bugs.chromium.org/p/chromium/issues/detail?id=774158
-	// 
-	// And with manifestV3 service workers do not support URL.createObjectURL
-	// so our best chance is to just pass the array bytes
-	// but there's a 64MB limit or Chrome literally crashes
-	packString: function (string) {
-		if (!Zotero.isChromium) return string;
-		if (Zotero.isManifestV3) {
-			if (string.length > MAX_STRING_LENGTH) {
-				// Truncating to MAX_CONTENT_SIZE.
-				string = string.slice(0, MAX_STRING_LENGTH);
+	getContentTypeFromXHR: function(xhr) {
+		var contentType = "application/octet-stream",
+			charset = null,
+			contentTypeHeader = xhr.getResponseHeader("Content-Type");
+		if (contentTypeHeader) {
+			// See RFC 2616 sec 3.7
+			var m = /^[^\x00-\x1F\x7F()<>@,;:\\"\/\[\]?={} ]+\/[^\x00-\x1F\x7F()<>@,;:\\"\/\[\]?={} ]+/.exec(contentTypeHeader);
+			if(m) contentType = m[0].toLowerCase();
+			m = /;\s*charset\s*=\s*("[^"]+"|[^\x00-\x1F\x7F()<>@,;:\\"\/\[\]?={} ]+)/.exec(contentTypeHeader);
+			if (m) {
+				charset = m[1];
+				if(charset[0] === '"') charset = charset.substring(1, charset.length-1);
 			}
-			return string;
 		}
-		return URL.createObjectURL(new Blob([string]));
+		return { contentType, charset };
 	},
 
-	unpackString: async function (string) {
-		if (!Zotero.isChromium) return string;
-		if (Zotero.isManifestV3) {
-			return string;
-		}
-		let blob = await (await fetch(string)).blob();
-		return new Promise((resolve) => {
-			var fileReader = new FileReader();
-			fileReader.onload = function(event) {
-				resolve(event.target.result);
-			};
-			fileReader.readAsText(blob);
-		});
-	}, 
-	
 	getNodeSelector(node) {
 		let selector = ``;
 		while (node.ownerDocument) {
@@ -169,6 +150,47 @@ Zotero.Utilities.Connector = {
 			b=ii(b,c,d,a,x[i+ 9],21, -343485551);a=ad(a,olda);b=ad(b,oldb);c=ad(c,oldc);d=ad(d,oldd);
 		}
 		return rh(a)+rh(b)+rh(c)+rh(d);
+	},
+	
+	/**
+	 * Converts an ArrayBuffer to a base64 encoded string
+	 * 
+	 * @param {ArrayBuffer} buffer - The ArrayBuffer to convert
+	 * @return {string} - The base64 encoded string
+	 */
+	arrayBufferToBase64: function(buffer) {
+		// Create a Uint8Array view of the ArrayBuffer
+		const uint8Array = new Uint8Array(buffer);
+		
+		// Convert to a binary string
+		let binary = '';
+		const len = uint8Array.byteLength;
+		for (let i = 0; i < len; i++) {
+			binary += String.fromCharCode(uint8Array[i]);
+		}
+		
+		// Convert binary string to base64
+		return btoa(binary);
+	},
+	
+	/**
+	 * Converts a base64 encoded string back to an ArrayBuffer
+	 * 
+	 * @param {string} base64 - The base64 encoded string to convert
+	 * @return {ArrayBuffer} - The ArrayBuffer
+	 */
+	base64ToArrayBuffer: function(base64) {
+		// Convert base64 to binary string
+		const binaryString = atob(base64);
+		const len = binaryString.length;
+		
+		// Create a Uint8Array from the binary string
+		const uint8Array = new Uint8Array(len);
+		for (let i = 0; i < len; i++) {
+			uint8Array[i] = binaryString.charCodeAt(i);
+		}
+		
+		return uint8Array.buffer;
 	}
 };
 

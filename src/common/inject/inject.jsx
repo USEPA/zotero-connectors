@@ -57,13 +57,14 @@ try {
 // Update: Except for 'application/pdf', like on https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=9919149
 const isAllowedIframeContentType = ['text/html', 'application/pdf'].includes(document.contentType);
 
-// Do not run on non-web pages (file://), test pages, safari extension pages (i.e. safari prefs)
+// Do not run on non-web pages (file://), safari extension pages (i.e. safari prefs)
 // or non-top Safari pages
 const isWeb = window.location.protocol === "http:" || window.location.protocol === "https:";
+// Run on test pages
 const isTestPage = Zotero.isBrowserExt && window.location.href.startsWith(browser.runtime.getURL('test'));
 
 // Not scraping on hidden iframes and only select frames
-const shouldInject = isWeb && !isTestPage && !isHiddenIFrame && (isTopWindow || isAllowedIframeContentType)
+const shouldInject = (isWeb || isTestPage) && !isHiddenIFrame && (isTopWindow || isAllowedIframeContentType)
 
 var instanceID = isTopWindow ? 0 : (new Date()).getTime();
 
@@ -124,6 +125,9 @@ Zotero.Inject = {
 				return PageSaving.onSaveAsWebpage(data);
 			}
 		});
+		Zotero.Messaging.addMessageListener('updateSession', (data) => {
+			return PageSaving.onUpdateSession(data);
+		})
 		// add listener to rerun detection on page modifications
 		Zotero.Messaging.addMessageListener("pageModified", Zotero.Utilities.debounce(function() {
 			PageSaving.onPageLoad(true);
@@ -333,14 +337,18 @@ Zotero.Inject = {
 	
 	addKeyboardShortcut(eventDescriptor, fn, elem) {
 		elem = elem || document;
-		elem.addEventListener('keydown', function ZoteroKeyboardShortcut(event) {
+		let listener = (event) => {
 			for (let prop in eventDescriptor) {
 				if (event[prop] != eventDescriptor[prop]) return;
 			}
 			event.stopPropagation();
 			event.preventDefault();
 			fn();
-		});
+		};
+		elem.addEventListener('keydown', listener);
+		return () => {
+			elem.removeEventListener('keydown', listener);
+		};
 	}
 };
 

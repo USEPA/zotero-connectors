@@ -308,7 +308,6 @@ Zotero.Proxies = new function() {
 		}
 		// add this host if we know a proxy
 		if (proxy.autoAssociate							// if autoAssociate is on
-			&& details.statusCode < 300					// and query was successful
 			&& (!Zotero.Proxies.hosts[host] || shouldRemapHostToMatchedProxy)		// and host is not saved
 			&& proxy.hosts.indexOf(host) === -1
 			&& !Zotero.Proxies._isBlacklisted(host)					// and host is not blacklisted
@@ -319,7 +318,7 @@ Zotero.Proxies = new function() {
 			}
 			proxy.hosts.push(host);
 			Zotero.Proxies.save(proxy);
-			Zotero.toggleRedirectLoopPrevention(false);
+			Zotero.Proxies.toggleRedirectLoopPrevention(false);
 
 			_showNotification(
 				'New Zotero Proxy Host',
@@ -502,6 +501,9 @@ Zotero.Proxies = new function() {
 				|| proxy.toProxyScheme == 'proxy.example.com/login?qurl=%s'
 				// Host is at the end of the domain part of the scheme
 				|| proxy.toProperScheme.includes('%h/')
+				// No-op proxy schemes that don't actually proxy anything (see #492)
+				|| proxy.toProperScheme == '%h/%p'
+				|| proxy.toProperScheme == '%h%p'
 		) {
 			return ["scheme.invalid"];
 		}
@@ -900,11 +902,7 @@ Zotero.Proxy.prototype.toProxy = function(uri) {
 		if (param == "%h") {
 			value = (uri.protocol == 'https:') ? uri.hostname.replace(/\./g, '-') : uri.hostname;
 		} else if (param == "%p") {
-			value = uri.pathname.substr(1);
-		} else if (param == "%d") {
-			value = uri.pathname.substr(0, uri.path.lastIndexOf("/"));
-		} else if (param == "%f") {
-			value = uri.pathname.substr(uri.path.lastIndexOf("/")+1)
+			value = uri.pathname.substr(1) + uri.search;
 		}
 
 		proxyURL = proxyURL.substr(0, this.indices[param])+value+proxyURL.substr(this.indices[param]+2);

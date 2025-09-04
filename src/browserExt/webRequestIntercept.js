@@ -58,15 +58,14 @@ Zotero.WebRequestIntercept = {
     },
 
 	offerSavingPDFInFrame: function(details) {
+		if (details.frameId === 0) return;
 		if (!details.responseHeadersObject['content-type']) return;
 		const contentType = details.responseHeadersObject['content-type'].split(';')[0];
 		
 		// If no translators are found for the top frame or the first child frame, and some frame
 		// contains a pdf, saving that PDF will be offered.
 		if (contentType == 'application/pdf') {
-			if (details.frameId != 0) {
-				setTimeout(() => Zotero.Connector_Browser.onPDFFrame(details.url, details.frameId, details.tabId));
-			}
+			setTimeout(() => Zotero.Connector_Browser.onPDFFrame(details.url, details.frameId, details.tabId));
 		}
 	},
 	
@@ -151,16 +150,7 @@ Zotero.WebRequestIntercept = {
 	
 	replaceHeaders: async function(url, headers) {
 		if (!Zotero.isBrowserExt) return;
-		if (Zotero.isManifestV3 && Zotero.isChromium) return this.replaceHeadersDNR(url, headers);
-			function headerReplacer(details) {
-				if (details.url === url) {
-					browser.webRequest.onBeforeSendHeaders.removeListener(headerReplacer);
-					Zotero.debug(`Replacing headers for ${url} to ${JSON.stringify(headers)}`);
-					headers = Object.assign(details.requestHeaders, headers);
-					return { requestHeaders: headers };
-				}
-			}
-		browser.webRequest.onBeforeSendHeaders.addListener(headerReplacer, {urls: ['<all_urls>'], types: ['xmlhttprequest']}, ['blocking', 'requestHeaders']);
+		return this.replaceHeadersDNR(url, headers);
 	},
 	
 	replaceHeadersDNR: async function(url, headers) {
@@ -176,14 +166,24 @@ Zotero.WebRequestIntercept = {
 			},
 			condition: {
 				resourceTypes: ['xmlhttprequest'],
-				initiatorDomains: [chrome.runtime.id],
+				initiatorDomains: [new URL(browser.runtime.getURL('')).hostname],
 			}
 		}];
+		// Keep the service worker alive while the rule is active
+		Zotero.Connector_Browser.setKeepServiceWorkerAlive(true);
 		try {
-			await browser.declarativeNetRequest.updateDynamicRules({
+			await browser.declarativeNetRequest.updateSessionRules({
 				removeRuleIds: rules.map(r => r.id),
 				addRules: rules,
 			});
+			// Automatically clean up the rule after 60 seconds in case the caller does not
+			setTimeout(async () => {
+				try {
+					await Zotero.WebRequestIntercept.removeRuleDNR(ruleID);
+				} catch (e) {
+					Zotero.logError(e);
+				}
+			}, 60000);
 			Zotero.debug(`HTTP: Added a DNR rule to change headers for ${url} to ${JSON.stringify(headers)}`);
 		}
 		catch (e) {
@@ -193,7 +193,8 @@ Zotero.WebRequestIntercept = {
 	},
 	
 	removeRuleDNR: async function(ruleId) {
-		return browser.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [ruleId] });
+		Zotero.Connector_Browser.setKeepServiceWorkerAlive(false);
+		return browser.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
 	}
 }
 

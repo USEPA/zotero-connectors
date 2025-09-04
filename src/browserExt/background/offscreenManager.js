@@ -40,7 +40,7 @@ Zotero.OffscreenManager = {
 			// Create offscreen document
 			await browser.offscreen.createDocument({
 				url: this.offscreenUrl,
-				reasons: ['DOM_SCRAPING', 'DOM_PARSER'],
+				reasons: ['DOM_PARSER'],
 				justification: 'Scraping the document with Zotero Translators',
 			});
 		}
@@ -57,7 +57,7 @@ Zotero.OffscreenManager = {
 
 		// Watch for browserext event of tab close and inform the offscreen page translate
 		browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
-			this.sendMessage('tabClosed', tabId);
+			this.sendMessage('tabClosed', [tabId]);
 		});
 		
 		// Run cleanup every 15min
@@ -114,6 +114,7 @@ self.onmessage = async (e) => {
 		// Resolve _initMessaging() in offscreenSandbox.js
 		let messagingOptions = {
 			handlerFunctionOverrides: OFFSCREEN_BACKGROUND_OVERRIDES,
+			overrideTarget: Zotero,
 		}
 		messagingOptions.sendMessage = (...args) => {
 			e.ports[0].postMessage(args)

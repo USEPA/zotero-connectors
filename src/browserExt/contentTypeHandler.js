@@ -45,36 +45,35 @@ Zotero.ContentTypeHandler = {
 		"text/ris", // Cell serves this
 		"ris" // Not even trying
 	]),
+	importContentDispositionExtensions: ["bib", "bibtex", "ris", "rdf"],
 	mv3CSLWhitelistRegexp: {
 		"https://www.zotero.org/styles/\\1": /https?:\/\/(?:www\.)zotero\.org\/styles\/?#importConfirm=(.*)$/,
 		"https://raw.githubusercontent.com/\\1/\\2": /https?:\/\/github\.com\/([^/]*\/[^/]*)\/[^/]*\/([^.]*.csl)#importConfirm$/,
 		"https://gitee.com/\\1/raw/\\2": /https?:\/\/gitee\.com\/([^/]+\/[^/]+)\/blob\/(.+\.csl)#importConfirm$/
 	},
 	ignoreURL: new Set(),
-	
+	_enabled: false,
+
 	init: function() {
 		if (Zotero.isManifestV3) {
-			chrome.declarativeNetRequest.updateEnabledRulesets({
-				disableRulesetIds: ['styleIntercept']
-			});
+			this._monitorInterceptConfirmation();
 		}
 	},
 
 	enable: function() {
+		if (!Zotero.Prefs.get('interceptKnownFileTypes')) return;
 		Zotero.WebRequestIntercept.addListener('headersReceived', Zotero.ContentTypeHandler.onHeadersReceived);
-		if (Zotero.isManifestV3) {
-			chrome.declarativeNetRequest.updateEnabledRulesets({
-				enableRulesetIds: ['styleIntercept']
-			});
+		if (!this._enabled && Zotero.isManifestV3) {
+			this._addDNRInterceptRules();
+			this._enabled = true;
 		}
 	},
 	
 	disable: function() {
 		Zotero.WebRequestIntercept.removeListener('headersReceived', Zotero.ContentTypeHandler.onHeadersReceived);
-		if (Zotero.isManifestV3) {
-			chrome.declarativeNetRequest.updateEnabledRulesets({
-				disableRulesetIds: ['styleIntercept']
-			});
+		if (this._enabled && Zotero.isManifestV3) {
+			this._removeDNRInterceptRules();
+			this._enabled = false;
 		}
 	},
 
@@ -89,6 +88,8 @@ Zotero.ContentTypeHandler = {
 		}
 
 		const contentType = details.responseHeadersObject['content-type'].split(';')[0];
+		const contentDisposition = details.responseHeadersObject['content-disposition'];
+		
 		if (Zotero.isManifestV3) {
 			for (let destination in Zotero.ContentTypeHandler.mv3CSLWhitelistRegexp) {
 				const regexp = Zotero.ContentTypeHandler.mv3CSLWhitelistRegexp[destination];
@@ -111,33 +112,48 @@ Zotero.ContentTypeHandler = {
 			}
 			return;
 		}
-		if (Zotero.ContentTypeHandler._isImportableStyle(details.url, contentType)) {
-			// We are in a blocking handler, and we need to return a navigation cancelling object,
-			// but we need to do more stuff afterwards
-			(async () => {
-				if (await Zotero.ContentTypeHandler._shouldImportStyle(details.tabId)) {
-					await Zotero.ContentTypeHandler.importFile(details.url, details.tabId, 'csl');
-				}
-				else {
-					await Zotero.ContentTypeHandler._redirectToOriginal(details.tabId, details.url);
-				}
-			})();
+		if (Zotero.ContentTypeHandler._isImportableStyle(details.url, contentType, contentDisposition)) {
+			// No await, because we need to return a navigation cancelling object
+			Zotero.ContentTypeHandler.handleImportableStyle(details.url, details.tabId);
 			return Zotero.ContentTypeHandler._cancelWebNavigation();
 		}
-		else if (Zotero.ContentTypeHandler._isImportableContent(contentType)) {
-			(async () => {
-				if (await Zotero.ContentTypeHandler._shouldImportContent(details.url, details.tabId)) {
-					await Zotero.ContentTypeHandler.importFile(details.url, details.tabId, 'import');
-				}
-				else {
-					await Zotero.ContentTypeHandler._redirectToOriginal(details.tabId, details.url);
-				}
-			})();
+		else if (Zotero.ContentTypeHandler._isImportableContent(contentType, contentDisposition)) {
+			// No await, because we need to return a navigation cancelling object
+			Zotero.ContentTypeHandler.handleImportableContent(details.url, details.tabId);
 			return Zotero.ContentTypeHandler._cancelWebNavigation();
 		}
 	},
 
-	_isImportableStyle: function (url, contentType) {
+	async handleImportableStyle(url, tabId) {
+		if (await Zotero.ContentTypeHandler._shouldImportStyle(tabId)) {
+			await Zotero.ContentTypeHandler.importFile(url, tabId, 'csl');
+			if (Zotero.isManifestV3) {
+				setTimeout(() => {
+					browser.tabs.goBack(tabId);
+				}, 2000);
+			}
+		}
+		else {
+			await Zotero.ContentTypeHandler._redirectToOriginal(tabId, url);
+		}
+	},
+
+	async handleImportableContent(url, tabId) {
+		if (await Zotero.ContentTypeHandler._shouldImportContent(url, tabId)) {
+			await Zotero.ContentTypeHandler.importFile(url, tabId, 'import');
+			if (Zotero.isManifestV3) {
+				setTimeout(() => {
+					browser.tabs.goBack(tabId);
+				}, 2000);
+			}
+		}
+		else {
+			await Zotero.ContentTypeHandler._redirectToOriginal(tabId, url);
+		}
+	},
+
+	_isImportableStyle: function (url, contentType, contentDisposition) {
+		const attachmentContentDisposition = contentDisposition && contentDisposition.trim().toLowerCase().startsWith('attachment');
 		// Offer to install CSL by Content-Type
 		if (Zotero.ContentTypeHandler.cslContentTypes.has(contentType)) {
 			return true;
@@ -146,6 +162,13 @@ Zotero.ContentTypeHandler = {
 		else if (/\.csl$/i.test(url)) {
 			let hosts = Zotero.Prefs.get('allowedCSLExtensionHosts');
 			if (Array.isArray(hosts) && hosts.some(host => new RegExp(host).test(url))) {
+				return true;
+			}
+		}
+		// Check Content-Disposition for .csl files
+		else if (attachmentContentDisposition) {
+			const filename = Zotero.ContentTypeHandler._getFilenameFromContentDisposition(contentDisposition);
+			if (filename && /\.csl$/i.test(filename)) {
 				return true;
 			}
 		}
@@ -158,12 +181,32 @@ Zotero.ContentTypeHandler = {
 		return response && response.button === 1;
 	},
 
-	_isImportableContent: function(contentType) {
-		return Zotero.Prefs.get('interceptKnownFileTypes') && Zotero.ContentTypeHandler.importContentTypes.has(contentType)
+	_isImportableContent: function(contentType, contentDisposition) {
+		const attachmentContentDisposition = contentDisposition && contentDisposition.trim().toLowerCase().startsWith('attachment');
+		// Check content type first
+		if (Zotero.Prefs.get('interceptKnownFileTypes') && Zotero.ContentTypeHandler.importContentTypes.has(contentType)) {
+			return true;
+		}
+		
+		// Check Content-Disposition for importable file extensions
+		if (Zotero.Prefs.get('interceptKnownFileTypes') && attachmentContentDisposition) {
+			const filename = Zotero.ContentTypeHandler._getFilenameFromContentDisposition(contentDisposition);
+			if (filename) {
+				// /\.(bib|bibtex|ris|rdf)$/i;
+				const extensionsPattern = Zotero.ContentTypeHandler.importContentDispositionExtensions.join('|');
+				const importFileExtRegex = new RegExp(`\\.(${extensionsPattern})$`, 'i');
+				if (importFileExtRegex.test(filename)) {
+					return true;
+				}
+			}
+		}
+		
+		return false;
 	},
 
 	_shouldImportContent: async function(url, tabId) {
 		if (!(await Zotero.Connector.checkIsOnline())) return false;
+		Zotero.debug(`_shouldImportContent: ${url}`)
 		const URI = new URL(url);
 		const hosts = Zotero.Prefs.get('allowedInterceptHosts');
 		const isEnabledHost = hosts.indexOf(URI.host) != -1;
@@ -182,6 +225,33 @@ Zotero.ContentTypeHandler = {
 			}
 		}
 	},
+
+	/**
+	 * Extract filename from Content-Disposition header
+	 * @param {string} contentDisposition - The Content-Disposition header value
+	 * @return {string|null} The extracted filename or null if not found
+	 */
+	_getFilenameFromContentDisposition: function(contentDisposition) {
+		if (!contentDisposition) return null;
+		
+		// Try to extract filename from "filename=" parameter
+		const filenameMatch = contentDisposition.match(/filename\s*=\s*(['"]?)([^'";\s]+)\1/i);
+		if (filenameMatch && filenameMatch[2]) {
+			return filenameMatch[2];
+		}
+		
+		// Try to extract filename from "filename*=" parameter (RFC 5987)
+		const filenameStarMatch = contentDisposition.match(/filename\*\s*=\s*([^']+)'[^']*'([^;]+)/i);
+		if (filenameStarMatch && filenameStarMatch[2]) {
+			try {
+				return decodeURIComponent(filenameStarMatch[2]);
+			} catch (e) {
+				return filenameStarMatch[2];
+			}
+		}
+		
+		return null;
+	},
 	
 	// Return this for a blocked webNavigation when showing a confirmation dialog
 	_cancelWebNavigation: function() {
@@ -194,14 +264,10 @@ Zotero.ContentTypeHandler = {
 	
 	_redirectToOriginal: async function(tabId, url) {
 		if (Zotero.isManifestV3) {
-			await chrome.declarativeNetRequest.updateEnabledRulesets({
-				disableRulesetIds: ['styleIntercept']
-			});
+			await this._removeDNRInterceptRules();
 			(async () => {
 				await Zotero.Promise.delay(2000);
-				chrome.declarativeNetRequest.updateEnabledRulesets({
-					enableRulesetIds: ['styleIntercept']
-				});
+				await this._addDNRInterceptRules();
 			})();
 		}
 		Zotero.ContentTypeHandler.ignoreURL.add(url);
@@ -210,7 +276,7 @@ Zotero.ContentTypeHandler = {
 	},
 	
 	_sendMessageAndHandleBlankPage: async function(message, props, tab) {
-		const confirmURL = browser.runtime.getURL(`confirm.html`);
+		const confirmURL = Zotero.getExtensionURL('confirm/confirm.html');
 		try {
 			var response = await Zotero.Messaging.sendMessage(message, props, tab);
 		} catch (e) {}
@@ -295,7 +361,7 @@ Zotero.ContentTypeHandler = {
 					'progressWindow.itemProgress',
 					{
 						id: null,
-						iconSrc: browser.runtime.getURL('images/csl-style.png'),
+						iconSrc: Zotero.getExtensionURL('images/csl-style.png'),
 						title: result.name,
 						progress: 100
 					},
@@ -338,6 +404,122 @@ Zotero.ContentTypeHandler = {
 				return Zotero.Messaging.sendMessage('progressWindow.done', [false, err], tab);
 			}
 		}
+	},
+	
+	async _addDNRInterceptRules() {
+		// responseHeaders are available on Chromium 128+, but there's no way to feature-guard
+		// for it directly, but Promise.try was also added in the same version
+		if (!Zotero.isManifestV3 || typeof Promise.try === "undefined") return;
+		
+		// Get base confirm URL
+		const confirmURL = Zotero.getExtensionURL('confirm/confirm.html');
+		
+		// Create a single rule for all CSL content types
+		const cslRule = {
+			id: 30000,
+			priority: 5,
+			action: {
+				type: 'redirect',
+				redirect: {
+					regexSubstitution: `${confirmURL}#importCsl=\\0`
+				}
+			},
+			condition: {
+				resourceTypes: ['main_frame'],
+				requestMethods: ['get'],
+				regexFilter: '.*',
+				responseHeaders: [
+					{
+						header: 'content-type',
+						values: Array.from(this.cslContentTypes).map(value => `${value}*`)
+					},
+					{
+						header: 'content-disposition',
+						values: ['attachment;*filename=*.csl*']
+					}
+				]
+			}
+		};
+	
+		// Create a single rule for all import content types
+		const importRule = {
+			id: 31000,
+			priority: 5,
+			action: {
+				type: 'redirect',
+				redirect: {
+					regexSubstitution: `${confirmURL}#importContent=\\0`
+				}
+			},
+			condition: {
+				resourceTypes: ['main_frame'],
+				requestMethods: ['get'],
+				regexFilter: '.*',
+				responseHeaders: [
+					{
+						header: 'content-type',
+						values: Array.from(this.importContentTypes).map(value => `${value}*`)
+					},
+					{
+						header: 'content-disposition',
+						values: this.importContentDispositionExtensions.map(ext => `attachment;*filename=*.${ext}*`)
+					}
+				]
+			}
+		};
+		
+		// Dynamic rules for content type handling
+		const rules = [cslRule, importRule];
+		await chrome.declarativeNetRequest.updateDynamicRules({
+			removeRuleIds: rules.map(r => r.id),
+			addRules: rules
+		});
+
+		// Static ruleset for github/gitee installation handling
+		await chrome.declarativeNetRequest.updateEnabledRulesets({
+			enableRulesetIds: ['styleIntercept']
+		});
+	},
+
+	async _removeDNRInterceptRules() {
+		if (!Zotero.isManifestV3) return;
+		await chrome.declarativeNetRequest.updateDynamicRules({
+			removeRuleIds: [30000, 31000]
+		});
+		await chrome.declarativeNetRequest.updateEnabledRulesets({
+			disableRulesetIds: ['styleIntercept']
+		});
+	},
+
+	// Wait for navigation to confirm.html that will occur due to DNR redirect
+	// rules above and handle import
+	async _monitorInterceptConfirmation() {
+		if (!Zotero.isManifestV3) return;
+
+		// Listen for navigation to confirm.html
+		Zotero.Messaging.addMessageListener('confirmImport', async (_, tab, frameId) => {
+			// Only handle main frame navigation
+			if (frameId !== 0) return;
+			
+			// Get the URL hash
+			const url = new URL(tab.url);
+			const hash = url.hash;
+			
+			// Handle CSL import
+			if (hash.startsWith('#importCsl=')) {
+				const originalUrl = hash.substring('#importCsl='.length);
+				if (originalUrl) {
+					Zotero.ContentTypeHandler.handleImportableStyle(originalUrl, tab.id);
+				}
+			}
+			// Handle other content import
+			else if (hash.startsWith('#importContent=')) {
+				const originalUrl = hash.substring('#importContent='.length);
+				if (originalUrl) {
+					Zotero.ContentTypeHandler.handleImportableContent(originalUrl, tab.id);
+				}
+			}
+		});
 	}
 };
 })();
